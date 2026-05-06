@@ -1,16 +1,33 @@
 import java.net.*;
 import java.io.*;
 import java.util.HashMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class myftpserver {
 
-	private String[] threadedLine = null;
-	private boolean threadCon = false;
-	private static int cmdNum = 0;
+	// volatile: written by ClientThread, read by ServerThread.
+	// threadedLine/remotePath are written before threadCon=true so the volatile
+	// write acts as a publish fence — ServerThread reads threadCon first, which
+	// guarantees it sees the updated threadedLine and remotePath values.
+	private volatile boolean threadCon = false;
+	private volatile String[] threadedLine = null;
+	private volatile String remotePath;
+
 	private final String serverPath = new File(System.getProperty("user.dir")).getAbsolutePath();
-	private String remotePath;
-	private static HashMap<Integer, Boolean> cmdID = new HashMap<>();
-	private static HashMap<String, String> fileStore = new HashMap<>();
+
+	// AtomicInteger: cmdNum is static and incremented by multiple ClientThread
+	// instances; each used synchronized(this) before, which only locked per-
+	// instance and provided no mutual exclusion across different clients.
+	private static final AtomicInteger cmdNum = new AtomicInteger(0);
+
+	// ConcurrentHashMap: cmdID is read by ClientThread transfer loops and written
+	// by TerminatorThread with no shared lock in the original code.
+	private static final ConcurrentHashMap<Integer, Boolean> cmdID = new ConcurrentHashMap<>();
+
+	// fileStore is always accessed inside synchronized(fileStore) so a plain
+	// HashMap is safe; the map itself is the monitor for wait/notifyAll.
+	private static final HashMap<String, String> fileStore = new HashMap<>();
 
 	public myftpserver(int nport, int tport) {
 		new ServerThread(nport, true).start();
@@ -38,14 +55,15 @@ public class myftpserver {
 
 					while (true) {
 						clientSocket = server.accept();
-						synchronized (this) {
-							if (!threadCon) {
-								System.out.println("Client found");
-								new ClientThread(clientSocket, cmd, false).start();
-							} else {
-								new ClientThread(clientSocket, threadedLine, true).start();
-								threadCon = false;
-							}
+						// threadCon is volatile: no synchronized block needed.
+						// ClientThread writes threadedLine/remotePath before writing threadCon=true,
+						// so reading threadCon=true here guarantees visibility of those fields.
+						if (!threadCon) {
+							System.out.println("Client found");
+							new ClientThread(clientSocket, cmd, false).start();
+						} else {
+							new ClientThread(clientSocket, threadedLine, true).start();
+							threadCon = false;
 						}
 					}
 				} else {
@@ -85,30 +103,33 @@ public class myftpserver {
 				String[] line = cmd;
 
 				try {
+					// Each ClientThread runs a single-threaded command loop on its own socket;
+					// no synchronized block is needed here. Shared state (cmdNum, cmdID,
+					// fileStore, threadCon/threadedLine/remotePath) is guarded separately.
 					while (!line[0].equals("quit")) {
-						synchronized (this) {
-							if (!newThread)
-								line = input.readUTF().split(" ");
+						if (!newThread)
+							line = input.readUTF().split(" ");
 
-							if (line.length > 2 && line[2].equals("&")) {
-								threadCon = true;
-								out.writeUTF(path);
-								line = new String[] { line[0], line[1] };
-								threadedLine = line;
-								remotePath = path;
-							} else if (line.length > 1 && line[1].endsWith("&")) {
-								threadCon = true;
-								out.writeUTF(path);
-								line[1] = line[1].substring(0, line[1].length() - 1);
-								threadedLine = line;
-								remotePath = path;
-							} else {
-								read(line);
-							}
-
-							if (newThread)
-								break;
+						if (line.length > 2 && line[2].equals("&")) {
+							// Publish threadedLine/remotePath before the volatile write to threadCon
+							// so ServerThread sees consistent values when it reads threadCon=true.
+							out.writeUTF(path);
+							threadedLine = new String[] { line[0], line[1] };
+							remotePath = path;
+							threadCon = true;
+							line = threadedLine;
+						} else if (line.length > 1 && line[1].endsWith("&")) {
+							out.writeUTF(path);
+							line[1] = line[1].substring(0, line[1].length() - 1);
+							threadedLine = line;
+							remotePath = path;
+							threadCon = true;
+						} else {
+							read(line);
 						}
+
+						if (newThread)
+							break;
 					}
 				} catch (IOException ioe) {
 					ioe.printStackTrace();
@@ -127,7 +148,10 @@ public class myftpserver {
 			}
 		}
 
-		public synchronized void read(String[] line) {
+		// read() dispatches commands. It is only ever called from this thread's own
+		// run() loop, so no method-level synchronized is needed. Shared state is
+		// guarded at the appropriate granularity inside each command method.
+		public void read(String[] line) {
 			try {
 				if (line[0].equals("ls")) {
 					ls();
@@ -136,19 +160,17 @@ public class myftpserver {
 				} else if (line[0].equals("mkdir")) {
 					mkdir(line[1]);
 				} else if (line[0].equals("get")) {
-					int curCmd = cmdNum;
+					int curCmd = cmdNum.getAndIncrement();
 					out.writeUTF("get");
-					out.writeInt(cmdNum);
-					cmdID.put(cmdNum, false);
-					cmdNum++;
+					out.writeInt(curCmd);
+					cmdID.put(curCmd, false);
 					out.writeUTF(line[1]);
 					get(line[1], curCmd);
 				} else if (line[0].equals("put")) {
-					int curCmd = cmdNum;
+					int curCmd = cmdNum.getAndIncrement();
 					out.writeUTF("put");
-					out.writeInt(cmdNum);
-					cmdID.put(cmdNum, false);
-					cmdNum++;
+					out.writeInt(curCmd);
+					cmdID.put(curCmd, false);
 					out.writeUTF(line[1]);
 					put(line[1], curCmd);
 				} else if (line[0].equals("pwd")) {
@@ -184,9 +206,7 @@ public class myftpserver {
 				}
 			}
 			try {
-				synchronized (this) {
-					out.writeUTF(message + "\n");
-				}
+				out.writeUTF(message + "\n");
 			} catch (IOException e) {
 				e.printStackTrace();
 			}
@@ -209,13 +229,9 @@ public class myftpserver {
 			try {
 				if (file.exists()) {
 					path = file.getAbsolutePath();
-					synchronized (this) {
-						out.writeUTF("Your working directory is now: " + path + "\n");
-					}
+					out.writeUTF("Your working directory is now: " + path + "\n");
 				} else {
-					synchronized (this) {
-						out.writeUTF("This directory does not exist, please enter valid directory!\n");
-					}
+					out.writeUTF("This directory does not exist, please enter valid directory!\n");
 				}
 			} catch (IOException e) {
 				e.printStackTrace();
@@ -226,31 +242,23 @@ public class myftpserver {
 			File dir = new File(path + "/" + line);
 			String fileInUse = dir.getAbsolutePath();
 
-			synchronized (this) {
-				acquireFile(fileInUse, "mkdir");
-			}
+			acquireFile(fileInUse, "mkdir");
 
 			try {
 				if (!dir.exists()) {
 					dir.mkdirs();
-					synchronized (this) {
-						out.writeUTF("Made " + line + "\n");
-					}
+					out.writeUTF("Made " + line + "\n");
 				} else {
-					synchronized (this) {
-						out.writeUTF(line + " already exists.\n");
-					}
+					out.writeUTF(line + " already exists.\n");
 				}
 			} catch (IOException e) {
 				e.printStackTrace();
 			}
 
-			synchronized (this) {
-				releaseFile(fileInUse);
-			}
+			releaseFile(fileInUse);
 		}
 
-		public synchronized void get(String line, int cmd) {
+		public void get(String line, int cmd) {
 			try {
 				File file = new File(path + "/" + line);
 				String fileInUse = file.getAbsolutePath();
@@ -291,7 +299,7 @@ public class myftpserver {
 			}
 		}
 
-		public synchronized void put(String src, int cmd) {
+		public void put(String src, int cmd) {
 			try {
 				String fileInUse = new File(path + "/" + src).getAbsolutePath();
 
@@ -337,15 +345,13 @@ public class myftpserver {
 
 		public void pwd() {
 			try {
-				synchronized (this) {
-					out.writeUTF(path + "\n");
-				}
+				out.writeUTF(path + "\n");
 			} catch (IOException e) {
 				e.printStackTrace();
 			}
 		}
 
-		public synchronized void delete(String line) {
+		public void delete(String line) {
 			File dir = new File(path + "/" + line);
 			String fileInUse = dir.getAbsolutePath();
 
@@ -365,27 +371,34 @@ public class myftpserver {
 			releaseFile(fileInUse);
 		}
 
-		// Returns true if a file operation is currently active on the given path
+		// Must only be called while holding the fileStore monitor.
 		private boolean isFileInUse(String fileInUse) {
 			String status = fileStore.get(fileInUse);
 			return status != null && (status.equals("delete") || status.equals("put") || status.equals("get"));
 		}
 
-		// Waits until no conflicting operation holds the file, then registers op
+		// Blocks until no conflicting operation holds the file, then registers op.
+		// Uses fileStore as the shared monitor so all ClientThread instances compete
+		// on the same lock (unlike synchronized(this) which is per-instance).
 		private void acquireFile(String fileInUse, String op) {
-			if (isFileInUse(fileInUse))
-				System.out.println("Waiting for previous command on file to finish.");
-			while (isFileInUse(fileInUse)) {
-				try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+			synchronized (fileStore) {
+				if (isFileInUse(fileInUse))
+					System.out.println("Waiting for previous command on file to finish.");
+				while (isFileInUse(fileInUse)) {
+					try { fileStore.wait(); } catch (InterruptedException ignored) {}
+				}
+				fileStore.put(fileInUse, op);
 			}
-			fileStore.put(fileInUse, op);
 		}
 
 		private void releaseFile(String fileInUse) {
-			fileStore.remove(fileInUse);
+			synchronized (fileStore) {
+				fileStore.remove(fileInUse);
+				fileStore.notifyAll();
+			}
 		}
 
-		// Silently deletes a file or directory tree without sending protocol messages
+		// Silently deletes a file or directory tree without sending protocol messages.
 		private void deleteRecursive(File file) {
 			if (file.isDirectory()) {
 				File[] contents = file.listFiles();
@@ -411,6 +424,7 @@ public class myftpserver {
 			try {
 				input = new DataInputStream(new BufferedInputStream(terminatorSocket.getInputStream()));
 				int cmd = input.readInt();
+				// ConcurrentHashMap.replace() is atomic; no additional locking needed.
 				cmdID.replace(cmd, true);
 			} catch (IOException e) {
 				e.printStackTrace();

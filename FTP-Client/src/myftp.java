@@ -32,6 +32,8 @@ public class myftp {
 		String msg = "";
 		String[] msg1 = null;
 
+		// Only the main thread ever touches out/in, so no synchronization is needed
+		// on stream access. ClientThread exclusively uses out1/in1.
 		while (!line.equals("quit")) {
 			try {
 				System.out.print("myftp> ");
@@ -46,9 +48,7 @@ public class myftp {
 					}
 				}
 
-				synchronized (this) {
-					out.writeUTF(line);
-				}
+				out.writeUTF(line);
 
 				if (newThread) {
 					path = in.readUTF();
@@ -100,32 +100,24 @@ public class myftp {
 						File file = new File(fileName);
 
 						if (file.exists()) {
-							synchronized (this) {
-								out.writeBoolean(true);
-							}
+							out.writeBoolean(true);
 							byte[] bytes = new byte[(int) file.length()];
 							int size = bytes.length;
 							DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
-							synchronized (this) {
-								out.writeInt(bytes.length);
-							}
+							out.writeInt(bytes.length);
 							int offset = 0;
 							int end = 0;
 
 							while (offset < size) {
 								end = ((offset + 1000) < size) ? 1000 : size - offset;
 								dis.readFully(bytes, offset, end);
-								synchronized (this) {
-									out.write(bytes, offset, end);
-								}
+								out.write(bytes, offset, end);
 								offset += end;
 							}
 							dis.close();
 							System.out.println(in.readUTF());
 						} else {
-							synchronized (this) {
-								out.writeBoolean(false);
-							}
+							out.writeBoolean(false);
 							System.out.println(in.readUTF());
 						}
 					} else if (newThread && (msg.equals("get") || msg.equals("put"))) {
@@ -144,12 +136,12 @@ public class myftp {
 								System.out.println("Your File is being sent");
 						}
 
-						synchronized (this) {
-							System.out.println();
-							ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID);
-							threadList.put(cmdID, task);
-							task.start();
-						}
+						// out1/in1 are assigned above and Thread.start() establishes
+						// happens-before, so ClientThread.run() sees the correct values.
+						System.out.println();
+						ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID);
+						threadList.put(cmdID, task);
+						task.start();
 						newThread = false;
 					} else if (!msg.equals("get") && !msg.equals("put")) {
 						System.out.println(msg);
@@ -191,7 +183,8 @@ public class myftp {
 		private Socket socket = null;
 		private String name;
 		private String line;
-		private boolean terminate;
+		// volatile: written by main thread via setTerm(), read by this thread's run()
+		private volatile boolean terminate;
 		private int tport;
 		private int cmdID;
 
