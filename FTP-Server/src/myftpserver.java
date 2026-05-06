@@ -268,9 +268,11 @@ public class myftpserver {
 		public void ls() {
 			String message = "";
 			File file = new File(path);
-			String listFiles[] = file.list();
-			for (String item : listFiles) {
-				message += (item + "\t");
+			String[] listFiles = file.list();
+			if (listFiles != null) {
+				for (String item : listFiles) {
+					message += (item + "\t");
+				}
 			}
 			try {
 				synchronized (this) {
@@ -323,12 +325,18 @@ public class myftpserver {
 		public void mkdir(String line) {
 			File dir = new File(path + "/" + line);
 			String fileInUse = dir.getAbsolutePath();
-			boolean sameFile = false;
+			boolean sameFile;
 
 			synchronized (this) {
-				// Prevents calls to make a directory that's currently be deleted
+				// Prevents calls to make a directory that's currently being deleted
+				String test = fileStore.get(fileInUse);
+				sameFile = (test != null && test.equals("delete"));
+				if (sameFile)
+					System.out.println("Waiting for previous command on file to finish.");
 				while (sameFile) {
-					sameFile = (fileStore.get(fileInUse) != null) && ((fileStore.get(fileInUse).equals("delete")));
+					try { Thread.sleep(10); } catch (InterruptedException ignored) {}
+					test = fileStore.get(fileInUse);
+					sameFile = (test != null && test.equals("delete"));
 				}
 			}
 
@@ -366,6 +374,7 @@ public class myftpserver {
 					if (sameFile)
 						System.out.println("Waiting for previous command on file to finish.");
 					while (sameFile) {
+						try { Thread.sleep(10); } catch (InterruptedException ignored) {}
 						test = fileStore.get(fileInUse);
 						sameFile = (test != null && (test.equals("delete"))) || (test != null && test.equals("put"))
 								|| (test != null && test.equals("get"));
@@ -381,7 +390,7 @@ public class myftpserver {
 					synchronized (this) {
 						out.writeInt(bytes.length);
 					}
-					BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
+					DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
 					int offset = 0;
 					int end = 0;
 					
@@ -390,11 +399,11 @@ public class myftpserver {
 						// time
 						if (!cmdID.get(cmd)) {
 							end = ((offset + 1000) < bytes.length) ? 1000 : bytes.length - offset;
-							bis.read(bytes, offset, end);
+							dis.readFully(bytes, offset, end);
 							synchronized (this) {
 								out.write(bytes, offset, end);
 							}
-							offset += 1000;
+							offset += end;
 						}
 						// Terminate command received and flag set to true
 						else {
@@ -402,7 +411,7 @@ public class myftpserver {
 							break;
 						}
 					}
-					bis.close();
+					dis.close();
 				} else {
 					synchronized (this) {
 						out.writeBoolean(false);
@@ -430,7 +439,7 @@ public class myftpserver {
 		public synchronized void put(String src, int cmd) {
 			try {
 				String fileInUse = new File(path + "/" + src).getAbsolutePath();
-				boolean sameFile = true;
+				boolean sameFile;
 
 				synchronized (this) {
 					String test = fileStore.get(fileInUse);
@@ -439,6 +448,7 @@ public class myftpserver {
 					if (sameFile)
 						System.out.println("Waiting for previous command on file to finish.");
 					while (sameFile) {
+						try { Thread.sleep(10); } catch (InterruptedException ignored) {}
 						test = fileStore.get(fileInUse);
 						sameFile = (test != null && (test.equals("delete"))) || (test != null && test.equals("put"))
 								|| (test != null && test.equals("get"));
@@ -446,41 +456,41 @@ public class myftpserver {
 					fileStore.put(fileInUse, "put");
 				}
 
-				if (!sameFile) {
-					String fileName = path + "/" + src;
-					boolean fileExists = input.readBoolean();
+				String fileName = path + "/" + src;
+				boolean fileExists = input.readBoolean();
 
-					if (fileExists) {
-						int size = input.readInt();
-						byte[] bytes = new byte[size];
-						FileOutputStream fos = new FileOutputStream(fileName);
-						BufferedOutputStream bos = new BufferedOutputStream(fos);
-						int offset = 0;
-						int end = 0;
+				if (fileExists) {
+					int size = input.readInt();
+					byte[] bytes = new byte[size];
+					FileOutputStream fos = new FileOutputStream(fileName);
+					BufferedOutputStream bos = new BufferedOutputStream(fos);
+					int offset = 0;
+					int end = 0;
 
-						while (offset < size) {
-							if (!cmdID.get(cmd)) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								input.read(bytes, offset, end);
-								bos.write(bytes, offset, end);
-								offset += 1000;
-							} else {
-								bytes = null;
-								break;
-							}
-
-						}
-						bos.close();
-						if (bytes == null) {
-							File file = new File(path + "/" + src);
-							file.delete();
+					while (offset < size) {
+						if (!cmdID.get(cmd)) {
+							end = ((offset + 1000) < size) ? 1000 : size - offset;
+							input.readFully(bytes, offset, end);
+							bos.write(bytes, offset, end);
+							offset += end;
 						} else {
-							synchronized (this) {
-								out.writeUTF("File " + src + " has been sent.\n");
-							}
+							bytes = null;
+							break;
 						}
-					} else
+					}
+					bos.close();
+					if (bytes == null) {
+						File file = new File(path + "/" + src);
+						file.delete();
+					} else {
+						synchronized (this) {
+							out.writeUTF("File " + src + " has been sent.\n");
+						}
+					}
+				} else {
+					synchronized (this) {
 						out.writeUTF("Error: File does not exist.\n");
+					}
 				}
 
 				synchronized (this) {
@@ -504,9 +514,9 @@ public class myftpserver {
 			}
 		}
 
-		// Deletes a specified local file
+		// Deletes a specified local file or directory
 		public synchronized void delete(String line) {
-			boolean sameFile = true;
+			boolean sameFile;
 			File dir = new File(path + "/" + line);
 			String fileInUse = dir.getAbsolutePath();
 
@@ -517,6 +527,7 @@ public class myftpserver {
 				if (sameFile)
 					System.out.println("Waiting for previous command on file to finish.");
 				while (sameFile) {
+					try { Thread.sleep(10); } catch (InterruptedException ignored) {}
 					test = fileStore.get(fileInUse);
 					sameFile = (test != null && (test.equals("delete"))) || (test != null && test.equals("put"))
 							|| (test != null && test.equals("get"));
@@ -524,46 +535,40 @@ public class myftpserver {
 				fileStore.put(fileInUse, "delete");
 			}
 
-			if (dir.exists()) {
-				File[] dirContents = dir.listFiles();
-
-				try {
-					if (dirContents != null) {
-						for (File file : dirContents) {
-							delete(file.toString());
-						}
-					}
+			try {
+				if (dir.exists()) {
+					deleteRecursive(dir);
 					synchronized (this) {
 						out.writeUTF("Deleted " + line + ".\n");
 					}
-				} catch (IOException e) {
-					// TODO Auto-generated catch block
-					e.printStackTrace();
-				}
-
-				dir.delete();
-			} else {
-				try {
+				} else {
 					synchronized (this) {
 						out.writeUTF("Error: File does not exist\n");
 					}
-				} catch (IOException e) {
-					// TODO Auto-generated catch block
-					e.printStackTrace();
 				}
+			} catch (IOException e) {
+				e.printStackTrace();
 			}
 
 			synchronized (this) {
 				fileStore.remove(fileInUse);
 			}
+		}
 
+		// Silently deletes a file or directory tree without sending protocol messages
+		private void deleteRecursive(File file) {
+			if (file.isDirectory()) {
+				File[] contents = file.listFiles();
+				if (contents != null) {
+					for (File child : contents) {
+						deleteRecursive(child);
+					}
+				}
+			}
+			file.delete();
 		}
 	}
 
-	/*
-	 * Terminator Class Skeleton code for now, we need to conceptualize this first
-	 * [delete this]
-	 */
 	private class TerminatorThread extends Thread {
 		private Socket terminatorSocket;
 		private DataInputStream input = null;
@@ -589,8 +594,11 @@ public class myftpserver {
 		}
 	}
 
-	// main
 	public static void main(String[] args) {
+		if (args.length < 2) {
+			System.out.println("Usage: myftpserver <nport> <tport>");
+			return;
+		}
 		int nport = Integer.parseInt(args[0]);
 		int tport = Integer.parseInt(args[1]);
 		myftpserver server = new myftpserver(nport, tport);

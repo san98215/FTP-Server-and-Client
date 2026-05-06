@@ -49,7 +49,7 @@ public class myftp {
 		// Read commands until "quit" is sent
 		while (!line.equals("quit")) {
 			try {
-				System.out.print("mytftp> ");
+				System.out.print("myftp> ");
 				line = input.readLine();
 
 				// Handle commands to spawn new thread
@@ -119,9 +119,9 @@ public class myftp {
 							// Reads and writes 1000 bytes at a time
 							while (offset < size) {
 								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in.read(bytes, offset, end);
+								in.readFully(bytes, offset, end);
 								bos.write(bytes, offset, end);
-								offset += 1000;
+								offset += end;
 							}
 							bos.close();
 
@@ -143,7 +143,7 @@ public class myftp {
 							}
 							byte[] bytes = new byte[(int) file.length()];
 							int size = bytes.length;
-							BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
+							DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
 							synchronized (this) {
 								out.writeInt(bytes.length);
 							}
@@ -152,13 +152,13 @@ public class myftp {
 
 							while (offset < size) {
 								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								bis.read(bytes, offset, end);
+								dis.readFully(bytes, offset, end);
 								synchronized (this) {
 									out.write(bytes, offset, end);
 								}
-								offset += 1000;
+								offset += end;
 							}
-							bis.close();
+							dis.close();
 
 							// Prints message of success
 							System.out.println(in.readUTF());
@@ -289,9 +289,9 @@ public class myftp {
 						while (offset < size) {
 							if (!terminate) {
 								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in1.read(bytes, offset, end);
+								in1.readFully(bytes, offset, end);
 								bos.write(bytes, offset, end);
-								offset += 1000;
+								offset += end;
 							} else {
 								terminate(name, tport, cmdID);
 								bytes = null;
@@ -316,7 +316,7 @@ public class myftp {
 						}
 						byte[] bytes = new byte[(int) file.length()];
 						int size = bytes.length;
-						BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
+						DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
 						synchronized (this) {
 							out1.writeInt(bytes.length);
 						}
@@ -325,11 +325,11 @@ public class myftp {
 						while (offset < size) {
 							if (!terminate) {
 								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								bis.read(bytes, offset, end);
+								dis.readFully(bytes, offset, end);
 								synchronized (this) {
 									out1.write(bytes, offset, end);
 								}
-								offset += 1000;
+								offset += end;
 							} else {
 								terminate(name, tport, cmdID);
 								bytes = null;
@@ -337,14 +337,14 @@ public class myftp {
 							}
 
 						}
-						bis.close();
+						dis.close();
 					} else {
 						synchronized (this) {
 							out1.writeBoolean(false);
 						}
 					}
 				}
-				System.out.print("\nFile transfer complete. \n\nmytftp> ");
+				System.out.print("\nFile transfer complete. \n\nmyftp> ");
 				out1.close();
 				in1.close();
 				socket.close();
@@ -370,6 +370,10 @@ public class myftp {
 	 * port on the server
 	 */
 	public static void main(String args[]) {
+		if (args.length < 3) {
+			System.out.println("Usage: myftp <server-host> <nport> <tport>");
+			return;
+		}
 		String machineName = args[0];
 		int nport = Integer.parseInt(args[1]);
 		int tport = Integer.parseInt(args[2]);
