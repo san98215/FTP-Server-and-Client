@@ -1,6 +1,8 @@
 import java.net.*;
 import java.util.HashMap;
 import java.io.*;
+import javax.net.SocketFactory;
+import javax.net.ssl.SSLSocketFactory;
 
 public class myftp {
 
@@ -15,9 +17,12 @@ public class myftp {
 	private String path;
 	private static HashMap<Integer, ClientThread> threadList = new HashMap<>();
 
-	public myftp(String name, int nport, int tport) {
+	private static final int BUF_SIZE = 8192;
+
+	public myftp(String name, int nport, int tport, boolean tls) {
+		SocketFactory factory = tls ? SSLSocketFactory.getDefault() : SocketFactory.getDefault();
 		try {
-			socket = new Socket(name, nport);
+			socket = factory.createSocket(name, nport);
 			System.out.println("Connected");
 			input = new BufferedReader(new InputStreamReader(System.in));
 			out = new DataOutputStream(socket.getOutputStream());
@@ -52,7 +57,7 @@ public class myftp {
 
 				if (newThread) {
 					path = in.readUTF();
-					threadSocket = new Socket(name, nport);
+					threadSocket = factory.createSocket(name, nport);
 					out1 = new DataOutputStream(threadSocket.getOutputStream());
 					in1 = new DataInputStream(new BufferedInputStream(threadSocket.getInputStream()));
 				}
@@ -75,21 +80,32 @@ public class myftp {
 						boolean fileExists = in.readBoolean();
 
 						if (fileExists) {
-							int size = in.readInt();
-							byte[] bytes = new byte[size];
-							FileOutputStream fos = new FileOutputStream(fileName1);
-							BufferedOutputStream bos = new BufferedOutputStream(fos);
-							int offset = 0;
-							int end = 0;
+							long totalSize = in.readLong();
+							// Resume: send offset of any existing partial file.
+							File existing = new File(fileName1);
+							long resumeOffset = existing.exists() ? existing.length() : 0;
+							if (resumeOffset >= totalSize) resumeOffset = 0;
+							out.writeLong(resumeOffset);
 
-							while (offset < size) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in.readFully(bytes, offset, end);
-								bos.write(bytes, offset, end);
-								offset += end;
+							RandomAccessFile raf = new RandomAccessFile(fileName1, "rw");
+							try {
+								raf.seek(resumeOffset);
+								byte[] buf = new byte[BUF_SIZE];
+								long remaining = totalSize - resumeOffset;
+								long received = resumeOffset;
+
+								while (remaining > 0) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									in.readFully(buf, 0, chunk);
+									raf.write(buf, 0, chunk);
+									remaining -= chunk;
+									received += chunk;
+									printProgress(fileName1, received, totalSize);
+								}
+							} finally {
+								raf.close();
 							}
-							bos.close();
-							System.out.println("File " + fileName1 + " has been downloaded.\n");
+							System.out.println("\nFile " + fileName1 + " has been downloaded.\n");
 						} else {
 							System.out.println("Error: File does not exist.\n");
 						}
@@ -100,22 +116,34 @@ public class myftp {
 						File file = new File(fileName);
 
 						if (file.exists()) {
+							long totalSize = file.length();
 							out.writeBoolean(true);
-							byte[] bytes = new byte[(int) file.length()];
-							int size = bytes.length;
-							DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
-							out.writeInt(bytes.length);
-							int offset = 0;
-							int end = 0;
+							out.writeLong(totalSize);
 
-							while (offset < size) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								dis.readFully(bytes, offset, end);
-								out.write(bytes, offset, end);
-								offset += end;
+							// Server tells us where to resume from.
+							long resumeOffset = in.readLong();
+							FileInputStream fis = new FileInputStream(file);
+							try {
+								if (resumeOffset > 0)
+									fis.getChannel().position(resumeOffset);
+								BufferedInputStream bis = new BufferedInputStream(fis);
+								byte[] buf = new byte[BUF_SIZE];
+								long remaining = totalSize - resumeOffset;
+								long sent = resumeOffset;
+
+								while (remaining > 0) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									int read = bis.read(buf, 0, chunk);
+									if (read < 0) break;
+									out.write(buf, 0, read);
+									remaining -= read;
+									sent += read;
+									printProgress(fileName, sent, totalSize);
+								}
+							} finally {
+								fis.close();
 							}
-							dis.close();
-							System.out.println(in.readUTF());
+							System.out.println("\n" + in.readUTF());
 						} else {
 							out.writeBoolean(false);
 							System.out.println(in.readUTF());
@@ -139,7 +167,7 @@ public class myftp {
 						// out1/in1 are assigned above and Thread.start() establishes
 						// happens-before, so ClientThread.run() sees the correct values.
 						System.out.println();
-						ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID);
+						ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID, factory);
 						threadList.put(cmdID, task);
 						task.start();
 						newThread = false;
@@ -165,9 +193,15 @@ public class myftp {
 		}
 	}
 
-	public void terminate(String name, int tport, int cmdID) {
+	private static void printProgress(String fileName, long done, long total) {
+		int pct = total == 0 ? 100 : (int) (done * 100 / total);
+		System.out.printf("\r  %s: %3d%%", fileName, pct);
+		System.out.flush();
+	}
+
+	public void terminate(String name, int tport, int cmdID, SocketFactory factory) {
 		try {
-			Socket tsocket = new Socket(name, tport);
+			Socket tsocket = factory.createSocket(name, tport);
 			DataOutputStream output = new DataOutputStream(tsocket.getOutputStream());
 			output.writeInt(cmdID);
 			output.close();
@@ -187,13 +221,15 @@ public class myftp {
 		private volatile boolean terminate;
 		private int tport;
 		private int cmdID;
+		private SocketFactory factory;
 
-		public ClientThread(Socket socket, String line, String name, int tport, int cmdID) {
+		public ClientThread(Socket socket, String line, String name, int tport, int cmdID, SocketFactory factory) {
 			this.socket = socket;
 			this.line = line;
 			this.name = name;
 			this.tport = tport;
 			this.cmdID = cmdID;
+			this.factory = factory;
 		}
 
 		public void run() {
@@ -203,28 +239,39 @@ public class myftp {
 					boolean fileExists = in1.readBoolean();
 
 					if (fileExists) {
-						int size = in1.readInt();
-						byte[] bytes = new byte[size];
-						FileOutputStream fos = new FileOutputStream(fileName1);
-						BufferedOutputStream bos = new BufferedOutputStream(fos);
-						int offset = 0;
-						int end = 0;
+						long totalSize = in1.readLong();
+						File existing = new File(fileName1);
+						long resumeOffset = existing.exists() ? existing.length() : 0;
+						if (resumeOffset >= totalSize) resumeOffset = 0;
+						out1.writeLong(resumeOffset);
 
-						while (offset < size) {
-							if (!terminate) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in1.readFully(bytes, offset, end);
-								bos.write(bytes, offset, end);
-								offset += end;
-							} else {
-								terminate(name, tport, cmdID);
-								bytes = null;
-								break;
+						RandomAccessFile raf = new RandomAccessFile(fileName1, "rw");
+						boolean terminated = false;
+						try {
+							raf.seek(resumeOffset);
+							byte[] buf = new byte[BUF_SIZE];
+							long remaining = totalSize - resumeOffset;
+							long received = resumeOffset;
+
+							while (remaining > 0) {
+								if (!terminate) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									in1.readFully(buf, 0, chunk);
+									raf.write(buf, 0, chunk);
+									remaining -= chunk;
+									received += chunk;
+									printProgress(fileName1, received, totalSize);
+								} else {
+									terminate(name, tport, cmdID, factory);
+									terminated = true;
+									break;
+								}
 							}
+						} finally {
+							raf.close();
 						}
-						bos.close();
 
-						if (bytes == null)
+						if (terminated)
 							new File(System.getProperty("user.dir") + "/" + fileName1).delete();
 					}
 				} else if (line.equals("put")) {
@@ -232,27 +279,37 @@ public class myftp {
 					File file = new File(fileName);
 
 					if (file.exists()) {
+						long totalSize = file.length();
 						out1.writeBoolean(true);
-						byte[] bytes = new byte[(int) file.length()];
-						int size = bytes.length;
-						DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
-						out1.writeInt(bytes.length);
-						int offset = 0;
-						int end = 0;
+						out1.writeLong(totalSize);
 
-						while (offset < size) {
-							if (!terminate) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								dis.readFully(bytes, offset, end);
-								out1.write(bytes, offset, end);
-								offset += end;
-							} else {
-								terminate(name, tport, cmdID);
-								bytes = null;
-								break;
+						long resumeOffset = in1.readLong();
+						FileInputStream fis = new FileInputStream(file);
+						try {
+							if (resumeOffset > 0)
+								fis.getChannel().position(resumeOffset);
+							BufferedInputStream bis = new BufferedInputStream(fis);
+							byte[] buf = new byte[BUF_SIZE];
+							long remaining = totalSize - resumeOffset;
+							long sent = resumeOffset;
+
+							while (remaining > 0) {
+								if (!terminate) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									int read = bis.read(buf, 0, chunk);
+									if (read < 0) break;
+									out1.write(buf, 0, read);
+									remaining -= read;
+									sent += read;
+									printProgress(fileName, sent, totalSize);
+								} else {
+									terminate(name, tport, cmdID, factory);
+									break;
+								}
 							}
+						} finally {
+							fis.close();
 						}
-						dis.close();
 					} else {
 						out1.writeBoolean(false);
 					}
@@ -276,12 +333,13 @@ public class myftp {
 
 	public static void main(String args[]) {
 		if (args.length < 3) {
-			System.out.println("Usage: myftp <server-host> <nport> <tport>");
+			System.out.println("Usage: myftp <server-host> <nport> <tport> [--tls]");
 			return;
 		}
 		String machineName = args[0];
 		int nport = Integer.parseInt(args[1]);
 		int tport = Integer.parseInt(args[2]);
-		new myftp(machineName, nport, tport);
+		boolean tls = args.length >= 4 && args[3].equals("--tls");
+		new myftp(machineName, nport, tport, tls);
 	}
 }

@@ -1,0 +1,16 @@
+[Unit]
+Description=My FTP Server
+After=network.target
+
+[Service]
+Type=simple
+User=ftpserver
+WorkingDirectory=/srv/ftp
+ExecStart=/usr/bin/java -cp /opt/myftpserver myftpserver 2121 2122
+Restart=on-failure
+RestartSec=5s
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

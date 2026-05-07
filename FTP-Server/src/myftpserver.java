@@ -3,6 +3,8 @@ import java.io.*;
 import java.util.HashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ServerSocketFactory;
+import javax.net.ssl.SSLServerSocketFactory;
 
 public class myftpserver {
 
@@ -14,7 +16,8 @@ public class myftpserver {
 	private volatile String[] threadedLine = null;
 	private volatile String remotePath;
 
-	private final String serverPath = new File(System.getProperty("user.dir")).getAbsolutePath();
+	// Resolved once at startup via getCanonicalPath() to prevent symlink tricks.
+	private final String serverPath;
 
 	// AtomicInteger: cmdNum is static and incremented by multiple ClientThread
 	// instances; each used synchronized(this) before, which only locked per-
@@ -29,24 +32,32 @@ public class myftpserver {
 	// HashMap is safe; the map itself is the monitor for wait/notifyAll.
 	private static final HashMap<String, String> fileStore = new HashMap<>();
 
-	public myftpserver(int nport, int tport) {
-		new ServerThread(nport, true).start();
-		new ServerThread(tport, false).start();
+	private static final int BUF_SIZE = 8192;
+
+	public myftpserver(int nport, int tport, boolean tls) throws IOException {
+		serverPath = new File(System.getProperty("user.dir")).getCanonicalPath();
+		ServerSocketFactory factory = tls
+			? SSLServerSocketFactory.getDefault()
+			: ServerSocketFactory.getDefault();
+		new ServerThread(nport, true, factory).start();
+		new ServerThread(tport, false, factory).start();
 	}
 
 	private class ServerThread extends Thread {
 		private Socket clientSocket = null;
 		private int port;
 		private boolean norm;
+		private ServerSocketFactory factory;
 
-		public ServerThread(int port, boolean norm) {
+		public ServerThread(int port, boolean norm, ServerSocketFactory factory) {
 			this.port = port;
 			this.norm = norm;
+			this.factory = factory;
 		}
 
 		public void run() {
 			try {
-				ServerSocket server = new ServerSocket(port);
+				ServerSocket server = factory.createServerSocket(port);
 				server.setReuseAddress(true);
 
 				if (norm) {
@@ -148,6 +159,18 @@ public class myftpserver {
 			}
 		}
 
+		// Resolves a client-supplied name against the current path and verifies the
+		// result stays within serverPath. Throws IOException on path-traversal attempt.
+		private String resolveSafe(String name) throws IOException {
+			File resolved = new File(path, name).getCanonicalFile();
+			String resolvedStr = resolved.getPath();
+			if (!resolvedStr.equals(serverPath) &&
+				!resolvedStr.startsWith(serverPath + File.separator)) {
+				throw new IOException("Access denied: path escapes server root");
+			}
+			return resolvedStr;
+		}
+
 		// read() dispatches commands. It is only ever called from this thread's own
 		// run() loop, so no method-level synchronized is needed. Shared state is
 		// guarded at the appropriate granularity inside each command method.
@@ -160,19 +183,21 @@ public class myftpserver {
 				} else if (line[0].equals("mkdir")) {
 					mkdir(line[1]);
 				} else if (line[0].equals("get")) {
+					String safePath = resolveSafe(line[1]);
 					int curCmd = cmdNum.getAndIncrement();
 					out.writeUTF("get");
 					out.writeInt(curCmd);
 					cmdID.put(curCmd, false);
 					out.writeUTF(line[1]);
-					get(line[1], curCmd);
+					get(safePath, curCmd);
 				} else if (line[0].equals("put")) {
+					String safePath = resolveSafe(line[1]);
 					int curCmd = cmdNum.getAndIncrement();
 					out.writeUTF("put");
 					out.writeInt(curCmd);
 					cmdID.put(curCmd, false);
 					out.writeUTF(line[1]);
-					put(line[1], curCmd);
+					put(safePath, curCmd);
 				} else if (line[0].equals("pwd")) {
 					pwd();
 				} else if (line[0].equals("delete")) {
@@ -192,7 +217,11 @@ public class myftpserver {
 					e.printStackTrace();
 				}
 			} catch (IOException e) {
-				e.printStackTrace();
+				try {
+					out.writeUTF("Error: " + e.getMessage() + "\n");
+				} catch (IOException ex) {
+					ex.printStackTrace();
+				}
 			}
 		}
 
@@ -213,38 +242,40 @@ public class myftpserver {
 		}
 
 		public void cd(String dir) {
-			File start = new File(path);
-
-			if (dir.contains("..")) {
-				path = start.getParent();
-				if (dir.equals("..")) {
-					dir = "";
-				} else {
-					dir = dir.substring(dir.indexOf('/') + 1, dir.length());
-				}
-			}
-
-			File file = new File(path + "/" + dir);
-
 			try {
-				if (file.exists()) {
-					path = file.getAbsolutePath();
+				String safePath = resolveSafe(dir);
+				File file = new File(safePath);
+				if (file.exists() && file.isDirectory()) {
+					path = safePath;
 					out.writeUTF("Your working directory is now: " + path + "\n");
 				} else {
 					out.writeUTF("This directory does not exist, please enter valid directory!\n");
 				}
 			} catch (IOException e) {
-				e.printStackTrace();
+				try {
+					out.writeUTF("Error: " + e.getMessage() + "\n");
+				} catch (IOException ex) {
+					ex.printStackTrace();
+				}
 			}
 		}
 
 		public void mkdir(String line) {
-			File dir = new File(path + "/" + line);
-			String fileInUse = dir.getAbsolutePath();
+			String fileInUse;
+			try {
+				fileInUse = resolveSafe(line);
+			} catch (IOException e) {
+				try {
+					out.writeUTF("Error: " + e.getMessage() + "\n");
+				} catch (IOException ex) {
+					ex.printStackTrace();
+				}
+				return;
+			}
 
 			acquireFile(fileInUse, "mkdir");
-
 			try {
+				File dir = new File(fileInUse);
 				if (!dir.exists()) {
 					dir.mkdirs();
 					out.writeUTF("Made " + line + "\n");
@@ -253,93 +284,122 @@ public class myftpserver {
 				}
 			} catch (IOException e) {
 				e.printStackTrace();
+			} finally {
+				releaseFile(fileInUse);
 			}
-
-			releaseFile(fileInUse);
 		}
 
-		public void get(String line, int cmd) {
+		// get protocol (resume-aware):
+		//   server → client: boolean exists
+		//   if exists:
+		//     server → client: long totalSize
+		//     client → server: long resumeOffset  (0 = fresh download)
+		//     server streams [resumeOffset, totalSize) in BUF_SIZE chunks
+		public void get(String safePath, int cmd) {
+			acquireFile(safePath, "get");
 			try {
-				File file = new File(path + "/" + line);
-				String fileInUse = file.getAbsolutePath();
-
-				acquireFile(fileInUse, "get");
+				File file = new File(safePath);
 
 				if (file.exists()) {
+					long totalSize = file.length();
 					out.writeBoolean(true);
-					byte[] bytes = new byte[(int) file.length()];
-					out.writeInt(bytes.length);
-					DataInputStream dis = new DataInputStream(new BufferedInputStream(new FileInputStream(file)));
-					int offset = 0;
-					int end = 0;
+					out.writeLong(totalSize);
 
-					while (offset < bytes.length) {
-						if (!cmdID.get(cmd)) {
-							end = ((offset + 1000) < bytes.length) ? 1000 : bytes.length - offset;
-							dis.readFully(bytes, offset, end);
-							out.write(bytes, offset, end);
-							offset += end;
-						} else {
-							bytes = null;
-							break;
+					long resumeOffset = input.readLong();
+					if (resumeOffset < 0 || resumeOffset > totalSize)
+						resumeOffset = 0;
+
+					FileInputStream fis = new FileInputStream(file);
+					try {
+						if (resumeOffset > 0)
+							fis.getChannel().position(resumeOffset);
+
+						BufferedInputStream bis = new BufferedInputStream(fis);
+						byte[] buf = new byte[BUF_SIZE];
+						long remaining = totalSize - resumeOffset;
+
+						while (remaining > 0) {
+							if (!cmdID.get(cmd)) {
+								int chunk = (int) Math.min(buf.length, remaining);
+								int read = bis.read(buf, 0, chunk);
+								if (read < 0) break;
+								out.write(buf, 0, read);
+								remaining -= read;
+							} else {
+								break;
+							}
 						}
+					} finally {
+						fis.close();
 					}
-					dis.close();
 				} else {
 					out.writeBoolean(false);
 				}
-
-				releaseFile(fileInUse);
 			} catch (IOException ioe) {
 				try {
 					out.writeUTF("Error: No such File\n");
 				} catch (IOException e) {
 					e.printStackTrace();
 				}
+			} finally {
+				releaseFile(safePath);
 			}
 		}
 
-		public void put(String src, int cmd) {
+		// put protocol (resume-aware):
+		//   client → server: boolean exists
+		//   if exists:
+		//     client → server: long totalSize
+		//     server → client: long resumeOffset  (0 = fresh, >0 = append from here)
+		//     client streams [resumeOffset, totalSize) in BUF_SIZE chunks
+		public void put(String safePath, int cmd) {
+			acquireFile(safePath, "put");
 			try {
-				String fileInUse = new File(path + "/" + src).getAbsolutePath();
-
-				acquireFile(fileInUse, "put");
-
-				String fileName = path + "/" + src;
 				boolean fileExists = input.readBoolean();
 
 				if (fileExists) {
-					int size = input.readInt();
-					byte[] bytes = new byte[size];
-					FileOutputStream fos = new FileOutputStream(fileName);
-					BufferedOutputStream bos = new BufferedOutputStream(fos);
-					int offset = 0;
-					int end = 0;
+					long totalSize = input.readLong();
 
-					while (offset < size) {
-						if (!cmdID.get(cmd)) {
-							end = ((offset + 1000) < size) ? 1000 : size - offset;
-							input.readFully(bytes, offset, end);
-							bos.write(bytes, offset, end);
-							offset += end;
-						} else {
-							bytes = null;
-							break;
+					// Resume: if a partial file already exists, tell client to continue.
+					File dest = new File(safePath);
+					long resumeOffset = dest.exists() ? dest.length() : 0;
+					if (resumeOffset >= totalSize) resumeOffset = 0; // stale partial, restart
+					out.writeLong(resumeOffset);
+
+					RandomAccessFile raf = new RandomAccessFile(dest, "rw");
+					try {
+						raf.seek(resumeOffset);
+						byte[] buf = new byte[BUF_SIZE];
+						long remaining = totalSize - resumeOffset;
+						boolean terminated = false;
+
+						while (remaining > 0) {
+							if (!cmdID.get(cmd)) {
+								int chunk = (int) Math.min(buf.length, remaining);
+								input.readFully(buf, 0, chunk);
+								raf.write(buf, 0, chunk);
+								remaining -= chunk;
+							} else {
+								terminated = true;
+								break;
+							}
 						}
-					}
-					bos.close();
-					if (bytes == null) {
-						new File(path + "/" + src).delete();
-					} else {
-						out.writeUTF("File " + src + " has been sent.\n");
+
+						if (terminated) {
+							// Leave partial file in place so a later resume can continue.
+						} else {
+							out.writeUTF("File " + dest.getName() + " has been sent.\n");
+						}
+					} finally {
+						raf.close();
 					}
 				} else {
 					out.writeUTF("Error: File does not exist.\n");
 				}
-
-				releaseFile(fileInUse);
 			} catch (IOException e) {
 				e.printStackTrace();
+			} finally {
+				releaseFile(safePath);
 			}
 		}
 
@@ -352,12 +412,21 @@ public class myftpserver {
 		}
 
 		public void delete(String line) {
-			File dir = new File(path + "/" + line);
-			String fileInUse = dir.getAbsolutePath();
+			String fileInUse;
+			try {
+				fileInUse = resolveSafe(line);
+			} catch (IOException e) {
+				try {
+					out.writeUTF("Error: " + e.getMessage() + "\n");
+				} catch (IOException ex) {
+					ex.printStackTrace();
+				}
+				return;
+			}
 
 			acquireFile(fileInUse, "delete");
-
 			try {
+				File dir = new File(fileInUse);
 				if (dir.exists()) {
 					deleteRecursive(dir);
 					out.writeUTF("Deleted " + line + ".\n");
@@ -366,9 +435,9 @@ public class myftpserver {
 				}
 			} catch (IOException e) {
 				e.printStackTrace();
+			} finally {
+				releaseFile(fileInUse);
 			}
-
-			releaseFile(fileInUse);
 		}
 
 		// Must only be called while holding the fileStore monitor.
@@ -434,11 +503,16 @@ public class myftpserver {
 
 	public static void main(String[] args) {
 		if (args.length < 2) {
-			System.out.println("Usage: myftpserver <nport> <tport>");
+			System.out.println("Usage: myftpserver <nport> <tport> [--tls]");
 			return;
 		}
 		int nport = Integer.parseInt(args[0]);
 		int tport = Integer.parseInt(args[1]);
-		new myftpserver(nport, tport);
+		boolean tls = args.length >= 3 && args[2].equals("--tls");
+		try {
+			new myftpserver(nport, tport, tls);
+		} catch (IOException e) {
+			System.err.println("Failed to start server: " + e.getMessage());
+		}
 	}
 }
