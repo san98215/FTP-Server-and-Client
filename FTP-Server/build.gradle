@@ -1,0 +1,6 @@
+jar {
+    archiveBaseName = 'myftpserver'
+    manifest {
+        attributes 'Main-Class': 'myftpserver'
+    }
+}

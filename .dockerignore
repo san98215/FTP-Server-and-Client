@@ -1,0 +1,5 @@
+.git
+*.class
+*.jar
+deploy/myftpserver.service
+README.md

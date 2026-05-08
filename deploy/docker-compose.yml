@@ -1,0 +1,17 @@
+services:
+  ftpserver:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "${NPORT:-2121}:2121"
+      - "${TPORT:-2122}:2122"
+    volumes:
+      - ftp-data:/data
+    environment:
+      NPORT: "${NPORT:-2121}"
+      TPORT: "${TPORT:-2122}"
+    restart: unless-stopped
+
+volumes:
+  ftp-data:

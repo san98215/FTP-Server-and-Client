@@ -1,39 +1,31 @@
 import java.net.*;
 import java.util.HashMap;
 import java.io.*;
+import javax.net.SocketFactory;
+import javax.net.ssl.SSLSocketFactory;
 
 public class myftp {
 
-	// Create socket & streams
 	private Socket socket = null;
-	private Socket tsocket = null;
 	private Socket threadSocket = null;
 	private BufferedReader input = null;
 	private DataOutputStream out = null;
 	private DataInputStream in = null;
-    private DataOutputStream out1 = null;
-    private DataInputStream in1 = null;
-	private boolean newThread = false; // flag to spawn a new thread
+	private DataOutputStream out1 = null;
+	private DataInputStream in1 = null;
+	private boolean newThread = false;
 	private String path;
-	private static HashMap<Integer, ClientThread> threadList = new HashMap<Integer, ClientThread>(); // stores spawned
-																										// threads for
-																										// possible
-																										// termination
+	private static HashMap<Integer, ClientThread> threadList = new HashMap<>();
 
-	// Constructor using ip address and port
-	public myftp(String name, int nport, int tport) {
-		// Establish connection
+	private static final int BUF_SIZE = 8192;
+
+	public myftp(String name, int nport, int tport, boolean tls) {
+		SocketFactory factory = tls ? SSLSocketFactory.getDefault() : SocketFactory.getDefault();
 		try {
-			socket = new Socket(name, nport);
+			socket = factory.createSocket(name, nport);
 			System.out.println("Connected");
-
-			// Take input from terminal
 			input = new BufferedReader(new InputStreamReader(System.in));
-
-			// Sends output to server
 			out = new DataOutputStream(socket.getOutputStream());
-
-			// Takes input from server
 			in = new DataInputStream(new BufferedInputStream(socket.getInputStream()));
 		} catch (UnknownHostException uhe) {
 			System.out.println(uhe);
@@ -41,183 +33,152 @@ public class myftp {
 			System.out.println(ioe);
 		}
 
-		// Create empty strings to fill for input
 		String line = "";
 		String msg = "";
 		String[] msg1 = null;
 
-		// Read commands until "quit" is sent
+		// main thread owns out/in; ClientThread owns out1/in1 — no sync needed
 		while (!line.equals("quit")) {
 			try {
-				System.out.print("mytftp> ");
+				System.out.print("myftp> ");
 				line = input.readLine();
 
-				// Handle commands to spawn new thread
 				if (line.endsWith("&")) {
 					newThread = true;
 					msg1 = line.split(" ");
-
-					if (msg1[0].equals("get")) {
-						if (msg1[1].endsWith("&"))
-							msg1[1] = msg1[1].substring(0, msg1[1].length() - 1); // Store argument of command excluding
-																					// '&'
-					} else if (msg1[0].equals("put")) {
+					if (msg1[0].equals("get") || msg1[0].equals("put")) {
 						if (msg1[1].endsWith("&"))
 							msg1[1] = msg1[1].substring(0, msg1[1].length() - 1);
 					}
 				}
-				synchronized (this) {
-					out.writeUTF(line);
-				}
 
-				// Prepares client to spawn thread by creating a new socket to the server to
-				// handle the command of the thread separately
+				out.writeUTF(line);
+
 				if (newThread) {
 					path = in.readUTF();
-					threadSocket = new Socket(name, nport);
-
+					threadSocket = factory.createSocket(name, nport);
 					out1 = new DataOutputStream(threadSocket.getOutputStream());
-
 					in1 = new DataInputStream(new BufferedInputStream(threadSocket.getInputStream()));
 				}
 
-				// Receive base command from server
-				if (!newThread) msg = in.readUTF();
-				else msg = in1.readUTF();
+				msg = newThread ? in1.readUTF() : in.readUTF();
 
 				if (!msg.equals("quit")) {
-
-					// Handles terminate commands
 					if (msg.equals("terminate")) {
 						int cmdID = in.readInt();
-
-						// Handle wrong command for terminate
 						if (threadList.get(cmdID) == null) {
 							System.out.println("Command " + cmdID + " is not in operation.\n");
 						} else {
 							threadList.get(cmdID).setTerm(true);
-
 							System.out.println("Command " + cmdID + " is terminating.\n");
 						}
-
-					}
-					// Handles normal get command
-					else if (!newThread && msg.equals("get")) {
+					} else if (!newThread && msg.equals("get")) {
 						int cmdID = in.readInt();
 						System.out.println("Command ID: " + cmdID);
 						String fileName1 = in.readUTF();
 						boolean fileExists = in.readBoolean();
 
 						if (fileExists) {
-							int size = in.readInt();
-							byte[] bytes = new byte[size];
-							FileOutputStream fos = new FileOutputStream(fileName1);
-							BufferedOutputStream bos = new BufferedOutputStream(fos);
-							int offset = 0;
-							int end = 0;
+							long totalSize = in.readLong();
+							File existing = new File(fileName1);
+							long resumeOffset = existing.exists() ? existing.length() : 0;
+							if (resumeOffset >= totalSize) resumeOffset = 0;
+							out.writeLong(resumeOffset);
 
-							// Reads and writes 1000 bytes at a time
-							while (offset < size) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in.read(bytes, offset, end);
-								bos.write(bytes, offset, end);
-								offset += 1000;
+							RandomAccessFile raf = new RandomAccessFile(fileName1, "rw");
+							try {
+								raf.seek(resumeOffset);
+								byte[] buf = new byte[BUF_SIZE];
+								long remaining = totalSize - resumeOffset;
+								long received = resumeOffset;
+
+								while (remaining > 0) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									in.readFully(buf, 0, chunk);
+									raf.write(buf, 0, chunk);
+									remaining -= chunk;
+									received += chunk;
+									printProgress(fileName1, received, totalSize);
+								}
+							} finally {
+								raf.close();
 							}
-							bos.close();
-
-							System.out.println("File " + fileName1 + " has been downloaded.\n");
-						} else
+							System.out.println("\nFile " + fileName1 + " has been downloaded.\n");
+						} else {
 							System.out.println("Error: File does not exist.\n");
-					}
-
-					// Handles normal put command
-					else if (!newThread && msg.equals("put")) {
+						}
+					} else if (!newThread && msg.equals("put")) {
 						int cmdID = in.readInt();
 						System.out.println("Command ID: " + cmdID);
 						String fileName = in.readUTF();
 						File file = new File(fileName);
 
 						if (file.exists()) {
-							synchronized (this) {
-								out.writeBoolean(true);
-							}
-							byte[] bytes = new byte[(int) file.length()];
-							int size = bytes.length;
-							BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
-							synchronized (this) {
-								out.writeInt(bytes.length);
-							}
-							int offset = 0;
-							int end = 0;
+							long totalSize = file.length();
+							out.writeBoolean(true);
+							out.writeLong(totalSize);
 
-							while (offset < size) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								bis.read(bytes, offset, end);
-								synchronized (this) {
-									out.write(bytes, offset, end);
+							long resumeOffset = in.readLong();
+							FileInputStream fis = new FileInputStream(file);
+							try {
+								if (resumeOffset > 0)
+									fis.getChannel().position(resumeOffset);
+								BufferedInputStream bis = new BufferedInputStream(fis);
+								byte[] buf = new byte[BUF_SIZE];
+								long remaining = totalSize - resumeOffset;
+								long sent = resumeOffset;
+
+								while (remaining > 0) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									int read = bis.read(buf, 0, chunk);
+									if (read < 0) break;
+									out.write(buf, 0, read);
+									remaining -= read;
+									sent += read;
+									printProgress(fileName, sent, totalSize);
 								}
-								offset += 1000;
+							} finally {
+								fis.close();
 							}
-							bis.close();
-
-							// Prints message of success
-							System.out.println(in.readUTF());
+							System.out.println("\n" + in.readUTF());
 						} else {
-							synchronized (this) {
-								out.writeBoolean(false);
-							}
-
-							// Prints message of non-existent file
+							out.writeBoolean(false);
 							System.out.println(in.readUTF());
 						}
-					}
-
-					// Handles commands that spawn new threads
-					else if (newThread && (msg.equals("get") || msg.equals("put"))) {
+					} else if (newThread && (msg.equals("get") || msg.equals("put"))) {
 						int cmdID = in1.readInt();
 						System.out.println("Command ID: " + cmdID);
 
-						// Checks for existing file here to keep proper syntax
 						if (msg.equals("get")) {
 							if (!new File(path + "/" + msg1[1]).exists())
 								System.out.println("Error: File does not exist.");
 							else
 								System.out.println("Your File is being downloaded.");
-						}	
-						else {
+						} else {
 							if (!new File(msg1[1]).exists())
 								System.out.println("Error: File does not exist.");
 							else
 								System.out.println("Your File is being sent");
 						}
 
-						// Spawn new thread
-						synchronized (this) {
-							System.out.println();
-							ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID);
-							threadList.put(cmdID, task); // Store thread and command ID in case the command needs to be
-															// terminated
-							task.start();
-						}
+						// Thread.start() happens-before run(), so ClientThread sees current out1/in1
+						System.out.println();
+						ClientThread task = new ClientThread(threadSocket, msg, name, tport, cmdID, factory);
+						threadList.put(cmdID, task);
+						task.start();
 						newThread = false;
-
-					}
-
-					// Handles all other commands
-					else if (!msg.equals("get") && !msg.equals("put")) {
+					} else if (!msg.equals("get") && !msg.equals("put")) {
 						System.out.println(msg);
 					}
-				}
-
-				else
+				} else {
 					line = "quit";
+				}
 			} catch (IOException i) {
 				System.out.println(i + "\nServer forcibly closed.");
 				line = "quit";
 			}
 		}
 
-		// Closes the connection
 		try {
 			System.out.println("Closing connection");
 			input.close();
@@ -228,19 +189,19 @@ public class myftp {
 		}
 	}
 
-	/*
-	 * Creates connection to termination port on server and passes the command ID of
-	 * the command to be terminated
-	 */
-	public void terminate(String name, int tport, int cmdID) {
+	private static void printProgress(String fileName, long done, long total) {
+		int pct = total == 0 ? 100 : (int) (done * 100 / total);
+		System.out.printf("\r  %s: %3d%%", fileName, pct);
+		System.out.flush();
+	}
+
+	public void terminate(String name, int tport, int cmdID, SocketFactory factory) {
 		try {
-			tsocket = new Socket(name, tport);
-
-			// Set up output connection to termination socket
+			Socket tsocket = factory.createSocket(name, tport);
 			DataOutputStream output = new DataOutputStream(tsocket.getOutputStream());
-
 			output.writeInt(cmdID);
 			output.close();
+			tsocket.close();
 		} catch (UnknownHostException e) {
 			e.printStackTrace();
 		} catch (IOException e) {
@@ -249,132 +210,131 @@ public class myftp {
 	}
 
 	private class ClientThread extends Thread {
-		// Create sockets, streams, and other necessary variables
 		private Socket socket = null;
 		private String name;
-		private String line; // Stores initial command from user that spawned thread
-		private boolean terminate; // Flag for terminating commands
+		private String line;
+		private volatile boolean terminate; // written by main thread, read by run()
 		private int tport;
 		private int cmdID;
+		private SocketFactory factory;
 
-		// Constructor for ClientThread
-		public ClientThread(Socket socket, String line, String name, int tport, int cmdID) {
+		public ClientThread(Socket socket, String line, String name, int tport, int cmdID, SocketFactory factory) {
 			this.socket = socket;
 			this.line = line;
 			this.name = name;
 			this.tport = tport;
 			this.cmdID = cmdID;
+			this.factory = factory;
 		}
 
-		/*
-		 * Handles thread-based commands. The functionality of the commands does not
-		 * change, and are implemented similarly to the normal commands.
-		 */
 		public void run() {
-		    
-		    try {
-
-			    if (line.equals("get")) {
+			try {
+				if (line.equals("get")) {
 					String fileName1 = in1.readUTF();
 					boolean fileExists = in1.readBoolean();
 
 					if (fileExists) {
-						int size = in1.readInt();
-						byte[] bytes = new byte[size];
-						FileOutputStream fos = new FileOutputStream(fileName1);
-						BufferedOutputStream bos = new BufferedOutputStream(fos);
-						int offset = 0;
-						int end = 0;
+						long totalSize = in1.readLong();
+						File existing = new File(fileName1);
+						long resumeOffset = existing.exists() ? existing.length() : 0;
+						if (resumeOffset >= totalSize) resumeOffset = 0;
+						out1.writeLong(resumeOffset);
 
-						while (offset < size) {
-							if (!terminate) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								in1.read(bytes, offset, end);
-								bos.write(bytes, offset, end);
-								offset += 1000;
-							} else {
-								terminate(name, tport, cmdID);
-								bytes = null;
-								break;
+						RandomAccessFile raf = new RandomAccessFile(fileName1, "rw");
+						boolean terminated = false;
+						try {
+							raf.seek(resumeOffset);
+							byte[] buf = new byte[BUF_SIZE];
+							long remaining = totalSize - resumeOffset;
+							long received = resumeOffset;
+
+							while (remaining > 0) {
+								if (!terminate) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									in1.readFully(buf, 0, chunk);
+									raf.write(buf, 0, chunk);
+									remaining -= chunk;
+									received += chunk;
+									printProgress(fileName1, received, totalSize);
+								} else {
+									terminate(name, tport, cmdID, factory);
+									terminated = true;
+									break;
+								}
 							}
-
+						} finally {
+							raf.close();
 						}
-						bos.close();
 
-						if (bytes == null) {
-							File file = new File(System.getProperty("user.dir") + "/" + fileName1);
-							file.delete();
-						}
+						if (terminated)
+							new File(System.getProperty("user.dir") + "/" + fileName1).delete();
 					}
 				} else if (line.equals("put")) {
 					String fileName = in1.readUTF();
 					File file = new File(fileName);
 
 					if (file.exists()) {
-						synchronized (this) {
-							out1.writeBoolean(true);
-						}
-						byte[] bytes = new byte[(int) file.length()];
-						int size = bytes.length;
-						BufferedInputStream bis = new BufferedInputStream(new FileInputStream(file));
-						synchronized (this) {
-							out1.writeInt(bytes.length);
-						}
-						int offset = 0;
-						int end = 0;
-						while (offset < size) {
-							if (!terminate) {
-								end = ((offset + 1000) < size) ? 1000 : size - offset;
-								bis.read(bytes, offset, end);
-								synchronized (this) {
-									out1.write(bytes, offset, end);
-								}
-								offset += 1000;
-							} else {
-								terminate(name, tport, cmdID);
-								bytes = null;
-								break;
-							}
+						long totalSize = file.length();
+						out1.writeBoolean(true);
+						out1.writeLong(totalSize);
 
+						long resumeOffset = in1.readLong();
+						FileInputStream fis = new FileInputStream(file);
+						try {
+							if (resumeOffset > 0)
+								fis.getChannel().position(resumeOffset);
+							BufferedInputStream bis = new BufferedInputStream(fis);
+							byte[] buf = new byte[BUF_SIZE];
+							long remaining = totalSize - resumeOffset;
+							long sent = resumeOffset;
+
+							while (remaining > 0) {
+								if (!terminate) {
+									int chunk = (int) Math.min(buf.length, remaining);
+									int read = bis.read(buf, 0, chunk);
+									if (read < 0) break;
+									out1.write(buf, 0, read);
+									remaining -= read;
+									sent += read;
+									printProgress(fileName, sent, totalSize);
+								} else {
+									terminate(name, tport, cmdID, factory);
+									break;
+								}
+							}
+						} finally {
+							fis.close();
 						}
-						bis.close();
 					} else {
-						synchronized (this) {
-							out1.writeBoolean(false);
-						}
+						out1.writeBoolean(false);
 					}
 				}
-				System.out.print("\nFile transfer complete. \n\nmytftp> ");
+
+				System.out.print("\nFile transfer complete.\n\nmyftp> ");
 				out1.close();
 				in1.close();
 				socket.close();
 				threadSocket = null;
-
 				interrupt();
 			} catch (IOException i) {
-			i.printStackTrace();
-				System.out.println(i);
+				i.printStackTrace();
 			}
 		}
 
-		// Sets the flag for a command to terminate
 		public void setTerm(boolean term) {
 			terminate = term;
 		}
 	}
 
-	/*
-	 * Creates an instance of myftp using command line arguments machineName handles
-	 * the address of the server to connect to nport stores the port number of the
-	 * normal port on the server tport stores the port number of the termination
-	 * port on the server
-	 */
 	public static void main(String args[]) {
+		if (args.length < 3) {
+			System.out.println("Usage: myftp <server-host> <nport> <tport> [--tls]");
+			return;
+		}
 		String machineName = args[0];
 		int nport = Integer.parseInt(args[1]);
 		int tport = Integer.parseInt(args[2]);
-
-		myftp client = new myftp(machineName, nport, tport);
+		boolean tls = args.length >= 4 && args[3].equals("--tls");
+		new myftp(machineName, nport, tport, tls);
 	}
-
 }
